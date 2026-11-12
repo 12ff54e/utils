@@ -8,6 +8,9 @@
  *   scalar types, and Butcher tableaux. Built-in methods: explicit RK2/3/4,
  *   fourth-order Lobatto IIIA and IIIB, and 2--6-stage Gauss-Legendre methods
  *   of orders 4/6/8/10/12.
+ * - MultistepIntegrator<T, Tableau> with fixed-step Adams-Bashforth and
+ *   Adams-Moulton methods of orders 1--4, RK4 startup, and caller-owned
+ *   derivative history. Adams-Moulton supports fixed-point and Newton solves.
  * - PartitionedIntegrator<T, Tableau, Predictor> with separate coefficients
  *   and stage times for two partitions. Includes position/velocity Verlet,
  *   fourth-order Lobatto IIIA--IIIB, implicit midpoint, and Boris tableaux.
@@ -1496,6 +1499,8 @@ class Integrator {
     template <typename State, typename System>
     using ExplicitStages = Stages<State, System>;
 
+    ZQ_ODE_HOST_DEVICE const tableau_type& tableau() const { return tableau_; }
+
     template <typename State, typename System>
     ZQ_ODE_HOST_DEVICE bool step(const State& initial_state,
                                  val_type time_step,
@@ -2062,6 +2067,235 @@ template <typename Tableau, typename Predictor>
 Integrator(Tableau, Predictor)
     -> Integrator<typename Tableau::val_type, Tableau, Predictor>;
 
+// y_(n+1) = y_n + h sum_j b[j] f_(n-j).
+template <typename T, std::size_t P = 4>
+struct AdamsBashforthTableau {
+    using val_type = T;
+    static_assert(P >= 1 && P <= 4,
+                  "Adams-Bashforth supports orders 1 through 4");
+    static constexpr std::size_t ORDER = P;
+    static constexpr std::size_t HISTORY = P;
+    static constexpr bool IMPLICIT = false;
+    using row_type = std::array<val_type, HISTORY>;
+
+    row_type b = [] {
+        if constexpr (P == 1) return row_type{1};
+        if constexpr (P == 2)
+            return row_type{val_type{3} / 2, -val_type{1} / 2};
+        if constexpr (P == 3)
+            return row_type{val_type{23} / 12, -val_type{4} / 3,
+                            val_type{5} / 12};
+        if constexpr (P == 4)
+            return row_type{val_type{55} / 24, -val_type{59} / 24,
+                            val_type{37} / 24, -val_type{3} / 8};
+    }();
+};
+
+// y_(n+1) = y_n + h (implicit_weight f_(n+1) + sum_j b[j] f_(n-j)).
+template <typename T, std::size_t P = 4>
+struct AdamsMoultonTableau {
+    using val_type = T;
+    static_assert(P >= 1 && P <= 4,
+                  "Adams-Moulton supports orders 1 through 4");
+    static constexpr std::size_t ORDER = P;
+    // AM1 retains f_n for its starting guess, though its formula needs none.
+    static constexpr std::size_t HISTORY = P > 1 ? P - 1 : 1;
+    static constexpr bool IMPLICIT = true;
+    using row_type = std::array<val_type, HISTORY>;
+
+    val_type implicit_weight = std::array<val_type, 4>{
+        1, val_type{1} / 2, val_type{5} / 12, val_type{3} / 8}[P - 1];
+    row_type b = [] {
+        if constexpr (P == 1) return row_type{0};
+        if constexpr (P == 2) return row_type{val_type{1} / 2};
+        if constexpr (P == 3)
+            return row_type{val_type{2} / 3, -val_type{1} / 12};
+        if constexpr (P == 4)
+            return row_type{val_type{19} / 24, -val_type{5} / 24,
+                            val_type{1} / 24};
+    }();
+};
+
+// Fixed-step Adams-form multistep engine. Tableau supplies ORDER, HISTORY,
+// IMPLICIT, newest-first past derivative weights b, and (if implicit) an
+// implicit_weight for f_(n+1). State-history formulas such as BDF need a
+// different engine. System has the same evaluate/advance contract as RK;
+// advance must accept arrays of sizes HISTORY, 1, and 4 (RK4 startup).
+template <typename T, typename Tableau = AdamsBashforthTableau<T>>
+class MultistepIntegrator {
+   public:
+    using val_type = T;
+    using tableau_type = Tableau;
+    static constexpr std::size_t ORDER = tableau_type::ORDER;
+    static constexpr std::size_t HISTORY = tableau_type::HISTORY;
+    static constexpr bool IMPLICIT = tableau_type::IMPLICIT;
+    static_assert(std::same_as<typename tableau_type::val_type, val_type>);
+    static_assert(ORDER > 0 && ORDER <= 4 && HISTORY > 0,
+                  "RK4 startup supports multistep orders 1 through 4");
+
+    // One cache per trajectory. Reset after external state/system/tableau
+    // changes, including collisions or event truncation. A different signed
+    // step size restarts history automatically. Only accepted steps commit.
+    template <typename State, typename Derivative>
+    class StepCacheData {
+       public:
+        ZQ_ODE_HOST_DEVICE void reset() { count_ = 0; }
+
+       private:
+        friend class MultistepIntegrator;
+        std::array<Derivative, HISTORY> derivatives_{};
+        std::size_t count_ = 0;
+        val_type time_step_ = 0;
+    };
+
+    template <typename State, typename System>
+    using StepCache = StepCacheData<State, typename System::derivative_type>;
+
+    ZQ_ODE_HOST_DEVICE explicit MultistepIntegrator(tableau_type tableau = {})
+        : tableau_(tableau) {}
+
+    ZQ_ODE_HOST_DEVICE const tableau_type& tableau() const { return tableau_; }
+
+    template <typename State, typename System>
+    ZQ_ODE_HOST_DEVICE bool step(const State& initial,
+                                 val_type h,
+                                 const System& system,
+                                 State& next,
+                                 StepCache<State, System>& cache) const
+        requires(!IMPLICIT)
+    {
+        return step(initial, h, system, next, cache,
+                    [](const State&, const State&) { return val_type{0}; });
+    }
+
+    // The norm has RK's contract: finite nonnegative state distance, with
+    // nonfinite states producing nonfinite distances. AM tests the residual
+    // of the endpoint it publishes. A zero step copies initial and keeps
+    // history; failure leaves both next and cache unchanged. Aliasing is valid.
+    template <typename State,
+              typename System,
+              typename ErrorNorm,
+              typename IterationOptions = FixedPointOptions<val_type>>
+    ZQ_ODE_HOST_DEVICE bool step(const State& initial,
+                                 val_type h,
+                                 const System& system,
+                                 State& next,
+                                 StepCache<State, System>& cache,
+                                 const ErrorNorm& error_norm,
+                                 IterationOptions options = {}) const
+        requires detail::ImplicitSolveOptions<IterationOptions, val_type>
+    {
+        static_assert(
+            IMPLICIT ||
+                std::same_as<IterationOptions, FixedPointOptions<val_type>>,
+            "Newton iteration requires an implicit tableau");
+        if (!detail::newton_finite(h)) return false;
+        if constexpr (IMPLICIT)
+            if (!detail::valid_iteration_options<val_type>(options))
+                return false;
+        if (h == 0) {
+            next = initial;
+            return true;
+        }
+        auto trial = cache;
+        if (trial.time_step_ != h) trial.reset();
+        if (trial.count_ == 0) {
+            if (!system.evaluate(initial, trial.derivatives_[0])) return false;
+            trial.count_ = 1;
+        }
+
+        State result;
+        typename System::derivative_type endpoint{};
+        if (trial.count_ < HISTORY) {
+            // Three startup steps for AB4, two for AM4; no startup for AM1/2.
+            const Integrator<val_type, RungeKutta4Tableau<val_type>> starter;
+            if (!starter.step(initial, h, system, result) ||
+                !system.evaluate(result, endpoint))
+                return false;
+        } else if constexpr (IMPLICIT) {
+            const State base = system.advance(initial, trial.derivatives_,
+                                              tableau_.b, HISTORY, h, 1);
+            if (!implicit_step(base, h, system, trial.derivatives_[0], result,
+                               endpoint, error_norm, options))
+                return false;
+        } else {
+            result = system.advance(initial, trial.derivatives_, tableau_.b,
+                                    HISTORY, h, 1);
+            if (!system.evaluate(result, endpoint)) return false;
+        }
+        const val_type error = error_norm(result, result);
+        if (!detail::newton_finite(error) || error < 0) return false;
+        for (std::size_t i = HISTORY - 1; i > 0; --i)
+            trial.derivatives_[i] = trial.derivatives_[i - 1];
+        trial.derivatives_[0] = endpoint;
+        if (trial.count_ < HISTORY) ++trial.count_;
+        trial.time_step_ = h;
+        cache = trial;
+        next = result;
+        return true;
+    }
+
+   private:
+    template <typename State,
+              typename System,
+              typename ErrorNorm,
+              typename IterationOptions>
+    ZQ_ODE_HOST_DEVICE bool implicit_step(
+        const State& base,
+        val_type h,
+        const System& system,
+        const typename System::derivative_type& current,
+        State& result,
+        typename System::derivative_type& endpoint,
+        const ErrorNorm& error_norm,
+        IterationOptions options) const {
+        using Derivative = typename System::derivative_type;
+        std::array<Derivative, 1> guess{current}, rhs{};
+        const std::array<val_type, 1> weights{tableau_.implicit_weight};
+        const auto evaluate = [&](const auto& values, auto& evaluated,
+                                  val_type& error) {
+            result = system.advance(base, values, weights, 1, h, 0);
+            if (!system.evaluate(result, evaluated[0])) return false;
+            const State updated =
+                system.advance(base, evaluated, weights, 1, h, 0);
+            error = error_norm(result, updated);
+            endpoint = evaluated[0];
+            return detail::newton_finite(error) && error >= 0;
+        };
+        if constexpr (std::same_as<IterationOptions, NewtonOptions<val_type>>) {
+            static_assert(detail::NEWTON_MAPPABLE<val_type, System, Derivative>,
+                          "Newton requires scalar/std::array derivatives or "
+                          "System::newton_components and newton_assign hooks");
+            using Components =
+                decltype(detail::newton_components<val_type>(system, current));
+            std::array<val_type, std::tuple_size_v<Components>> values{};
+            detail::newton_pack(system, guess, values);
+            const auto residual = [&](const auto& x, auto& mapped,
+                                      val_type& error) {
+                detail::newton_unpack(system, x, guess);
+                if (!evaluate(guess, rhs, error)) return false;
+                detail::newton_pack(system, rhs, mapped);
+                return true;
+            };
+            return detail::newton_solve(values, residual, options);
+        } else {
+            for (std::size_t i = 0; i < options.max_iterations; ++i) {
+                val_type error = 0;
+                if (!evaluate(guess, rhs, error)) return false;
+                if (error <= options.tolerance) return true;
+                guess = rhs;
+            }
+            return false;
+        }
+    }
+
+    const tableau_type tableau_;
+};
+
+template <typename Tableau>
+MultistepIntegrator(Tableau)
+    -> MultistepIntegrator<typename Tableau::val_type, Tableau>;
+
 // Two-partition RK with independent coefficients and stage times. System
 // supplies first_derivative_type, second_derivative_type, evaluate_first,
 // evaluate_second, and:
@@ -2187,6 +2421,8 @@ class PartitionedIntegrator {
                                                       predictor_type = {})
         : tableau_(tableau),
           additional_(additional_coefficients(tableau_, val_type{1})) {}
+
+    ZQ_ODE_HOST_DEVICE const tableau_type& tableau() const { return tableau_; }
 
     template <typename State, typename System>
     ZQ_ODE_HOST_DEVICE bool step(const State& initial,
@@ -3132,10 +3368,12 @@ ZQ_ODE_HOST_DEVICE inline bool event_finite(double value) {
 template <typename EventType>
 ZQ_ODE_HOST_DEVICE EventStatus validate_event(const EventType& event) {
     if constexpr (std::is_pointer_v<decltype(event.condition)> ||
+                  std::is_member_pointer_v<decltype(event.condition)> ||
                   requires { event.condition.operator bool(); })
         if (!static_cast<bool>(event.condition))
             return EventStatus::INVALID_EVENT;
     if constexpr (std::is_pointer_v<decltype(event.callback)> ||
+                  std::is_member_pointer_v<decltype(event.callback)> ||
                   requires { event.callback.operator bool(); })
         if (!static_cast<bool>(event.callback))
             return EventStatus::INVALID_EVENT;
@@ -3157,9 +3395,9 @@ ZQ_ODE_HOST_DEVICE EventStatus locate_event(EventType& event,
                                             const State& next,
                                             Interpolate& interpolate,
                                             std::optional<State>& root) {
-    const double first = event.condition(previous);
+    const double first = std::invoke(event.condition, previous);
     if (!event_finite(first)) return EventStatus::NONFINITE_CONDITION;
-    const double last = event.condition(next);
+    const double last = std::invoke(event.condition, next);
     if (!event_finite(last)) return EventStatus::NONFINITE_CONDITION;
     const bool rising = first < 0 && last >= 0;
     const bool falling = first > 0 && last <= 0;
@@ -3191,7 +3429,7 @@ ZQ_ODE_HOST_DEVICE EventStatus locate_event(EventType& event,
         if (!event_finite(state.time) || state.time < previous.time ||
             state.time > next.time)
             return EventStatus::INVALID_INTERPOLATION;
-        const double value = event.condition(state);
+        const double value = std::invoke(event.condition, state);
         if (!event_finite(value)) return EventStatus::NONFINITE_CONDITION;
         if (value == 0 || (upper - lower) * duration <= tolerance) {
             root = std::move(state);
@@ -3258,11 +3496,12 @@ ZQ_ODE_HOST_DEVICE EventResult<State> dispatch_events(
             using result_type =
                 std::invoke_result_t<decltype((event.callback)), const State&>;
             if constexpr (std::same_as<result_type, void>) {
-                event.callback(occurrence.state);
+                std::invoke(event.callback, occurrence.state);
                 return EventStatus::SUCCESS;
             } else {
                 static_assert(std::same_as<result_type, EventAction>);
-                const auto action = event.callback(occurrence.state);
+                const auto action =
+                    std::invoke(event.callback, occurrence.state);
                 if (action == EventAction::STOP) return EventStatus::STOP;
                 if (action == EventAction::CONTINUE)
                     return EventStatus::SUCCESS;
