@@ -8,6 +8,8 @@
  *   scalar types, and Butcher tableaux. Built-in methods: explicit RK2/3/4,
  *   fourth-order Lobatto IIIA and IIIB, and 2--6-stage Gauss-Legendre methods
  *   of orders 4/6/8/10/12.
+ * - Fixed-step linearly implicit Crank-Nicolson, ROS2 and TR-BDF2 for
+ *   M u' = F(u). The system solves for increments with its own workspace.
  * - MultistepIntegrator<T, Tableau> with fixed-step Adams-Bashforth and
  *   Adams-Moulton methods of orders 1--4, RK4 startup, and caller-owned
  *   derivative history. Adams-Moulton supports fixed-point and Newton solves.
@@ -61,6 +63,7 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <numbers>
 #include <numeric>
 #include <optional>
 #include <span>
@@ -1408,6 +1411,7 @@ ZQ_ODE_HOST_DEVICE bool symmetric_step(T& time_step,
 }  // namespace detail
 
 // Runge-Kutta integrator driven entirely by Tableau::A, b, and c.
+// Linearly implicit tableaux use the separate increment contract below.
 // Implicit tableaus declare IMPLICIT = true and supply predictor weights beta.
 // Tableaus without IMPLICIT retain the explicit interface.
 // System must provide:
@@ -2058,6 +2062,163 @@ class Integrator {
         constexpr val_type MAXIMUM = std::numeric_limits<val_type>::max();
         return value >= -MAXIMUM && value <= MAXIMUM;
     }
+};
+
+// Linearly implicit stages for M u' = F(u). At zero-based stage i, solve
+//   [M(initial) - gamma*h*J_F(initial)] k_i =
+//       h sum_{j<=i} rhs_weights[j] F(U_j)
+//       + M(mass_state) sum_{j<i} mass_weights[j] k_j.
+// current = U_i. The spans borrow the i previous increments, i+1 RHS
+// weights and i mass weights for the duration of solve_stage().
+template <typename T, typename State, typename Increment>
+struct LinearStage {
+    using val_type = T;
+
+    const State& initial;
+    const State& current;
+    const State& mass_state;
+    std::span<const Increment> increments;
+    std::span<const val_type> rhs_weights;
+    std::span<const val_type> mass_weights;
+    val_type h;
+    val_type gamma;
+    std::size_t index;
+};
+
+namespace detail {
+
+template <typename T, std::size_t S>
+struct Linear2Coefficients {
+    using val_type = T;
+    using row_type = std::array<val_type, S>;
+    using matrix_type = std::array<row_type, S>;
+
+    static constexpr std::size_t ORDER = 2;
+    static constexpr std::size_t STAGES = S;
+    static constexpr bool IMPLICIT = true;
+    static constexpr bool LINEARLY_IMPLICIT = true;
+
+    val_type gamma{};
+    matrix_type state_weights{}, rhs_weights{}, mass_weights{};
+    row_type b{}, c{};
+    bool mass_at_initial = true;
+};
+
+}  // namespace detail
+
+// One linearization about u_n. Use AdamsMoultonTableau<T, 2> for the
+// fully implicit trapezoidal rule on an ordinary derivative system.
+template <typename T>
+struct CrankNicolsonTableau : detail::Linear2Coefficients<T, 1> {
+    ZQ_ODE_HOST_DEVICE constexpr CrankNicolsonTableau() {
+        this->gamma = T{1} / 2;
+        this->rhs_weights[0] = {1};
+        this->b = {1};
+    }
+};
+
+// ROS2 with the smaller L-stable root. Keep both increments in the
+// half-sum convention, so the second RHS includes 2*h*F(u_n) - 2*M_n*k_1.
+template <typename T>
+struct ROS2Tableau : detail::Linear2Coefficients<T, 2> {
+    ZQ_ODE_HOST_DEVICE constexpr ROS2Tableau() {
+        this->gamma = 1 - std::numbers::sqrt2_v<T> / 2;
+        this->state_weights[1] = {1, 0};
+        this->rhs_weights[0] = {1, 0};
+        this->rhs_weights[1] = {2, 1};
+        this->mass_weights[1] = {-2, 0};
+        this->b = {T{1} / 2, T{1} / 2};
+        this->c = {0, 1};
+    }
+};
+
+// One linear solve per TR-BDF2 substep with the same left-hand side.
+// The BDF2 mass term uses the state after the trapezoidal substep.
+template <typename T>
+struct TRBDF2Tableau : detail::Linear2Coefficients<T, 2> {
+    ZQ_ODE_HOST_DEVICE constexpr TRBDF2Tableau() {
+        this->gamma = 1 - std::numbers::sqrt2_v<T> / 2;
+        this->state_weights[1] = {1, 0};
+        this->rhs_weights[0] = {2 * this->gamma, 0};
+        this->rhs_weights[1] = {0, this->gamma};
+        this->mass_weights[1] = {(std::numbers::sqrt2_v<T> - 1) / 2, 0};
+        this->b = {1, 1};
+        this->c = {0, 2 * this->gamma};
+        this->mass_at_initial = false;
+    }
+};
+
+// System supplies increment_type, workspace_type and two const operations:
+//   bool solve_stage(const LinearStage<T, State, increment_type>&,
+//                    workspace_type&, increment_type& k)
+//   State advance(initial, increments, weights, count, h, c)
+// advance adds sum_{j<count} weights[j]*k_j and advances time by c*h.
+// The increments already include h. The caller owns the workspace and can
+// reuse a matrix, factors and saved RHS values within a step. Stage zero
+// starts a new attempt, including after failure. A failed solve leaves next
+// unchanged. The workspace can contain partial results from that attempt.
+template <typename T, typename Tableau, typename Predictor>
+    requires(Tableau::LINEARLY_IMPLICIT)
+class Integrator<T, Tableau, Predictor> {
+   public:
+    using val_type = T;
+    using tableau_type = Tableau;
+    using predictor_type = Predictor;
+
+    static constexpr std::size_t ORDER = tableau_type::ORDER;
+    static constexpr std::size_t STAGES = tableau_type::STAGES;
+    static constexpr bool IMPLICIT = true;
+    static_assert(std::same_as<val_type, typename tableau_type::val_type>);
+    static_assert(ORDER > 0 && STAGES > 0);
+    static_assert(std::same_as<predictor_type, ContinuousOutputPredictor>,
+                  "linearly implicit stages do not use starting predictors");
+
+    ZQ_ODE_HOST_DEVICE explicit constexpr Integrator(tableau_type tableau = {})
+        : tableau_(tableau) {}
+
+    ZQ_ODE_HOST_DEVICE const tableau_type& tableau() const { return tableau_; }
+
+    template <typename State, typename System>
+    ZQ_ODE_HOST_DEVICE bool step(
+        const State& initial,
+        val_type h,
+        const System& system,
+        State& next,
+        typename System::workspace_type& workspace) const {
+        if (!detail::newton_finite(h)) return false;
+        if (h == 0) {
+            next = initial;
+            return true;
+        }
+        using Increment = typename System::increment_type;
+        std::array<Increment, STAGES> increments{};
+        const auto solve = [&](std::size_t i, const State& current) {
+            const LinearStage<T, State, Increment> stage{
+                initial,
+                current,
+                tableau_.mass_at_initial ? initial : current,
+                {increments.data(), i},
+                {tableau_.rhs_weights[i].data(), i + 1},
+                {tableau_.mass_weights[i].data(), i},
+                h,
+                tableau_.gamma,
+                i};
+            return system.solve_stage(stage, workspace, increments[i]);
+        };
+        if (!solve(0, initial)) return false;
+        for (std::size_t i = 1; i < STAGES; ++i) {
+            const State current =
+                system.advance(initial, increments, tableau_.state_weights[i],
+                               i, h, tableau_.c[i]);
+            if (!solve(i, current)) return false;
+        }
+        next = system.advance(initial, increments, tableau_.b, STAGES, h,
+                              val_type{1});
+        return true;
+    }
+
+   private:
+    const tableau_type tableau_;
 };
 
 template <typename Tableau>

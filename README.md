@@ -192,6 +192,50 @@ records successful stages: pass it after the output for explicit methods, or
 after the cache for implicit methods. No rollback is performed on side effects
 inside caller-supplied systems or norms.
 
+### Linearly implicit steps
+
+For `M u' = F(u)`, use a fixed-step tableau with a caller-owned linear solver.
+The methods below have order two for autonomous systems with constant,
+nonsingular `M` and the exact Jacobian of `F`.
+
+| Tableau | Linear solves per step | Mass matrix for the second right-hand side |
+| --- | ---: | --- |
+| `CrankNicolsonTableau<T>` | 1 | — |
+| `ROS2Tableau<T>` | 2 | At the initial state |
+| `TRBDF2Tableau<T>` | 2 | At the intermediate state |
+
+```cpp
+const ode::Integrator solver(ode::ROS2Tableau<double>{});
+System::workspace_type work;
+bool accepted = solver.step(initial, h, system, next, work);
+```
+
+Define `System::increment_type` for a field increment and
+`System::workspace_type` for scratch storage. The system provides two
+const operations.
+
+- `solve_stage(stage, work, increment)` solves the linear system below and
+  returns `false` on failure. For stage `i = stage.index`, starting at zero,
+  `stage.current` is `U[i]` and `stage.initial` is `U[0]`. The spans in
+  `ode::LinearStage<T, State, increment_type>` last for this call.
+- `advance(initial, increments, weights, count, h, c)` returns the initial
+  state plus `sum(weights[j] * increments[j])` for `j < count`. Each increment
+  **already includes the step size**. Advance the clock by `c * h`.
+
+```text
+W = M(initial) - gamma * h * J_F(initial)
+W * increment = h * sum(rhs_weights[j] * F(U[j]), j <= i)
+              + M(mass_state) * sum(mass_weights[j] * increments[j], j < i)
+```
+
+Stage zero starts a new attempt. Store earlier force values and reuse the
+same matrix and preconditioner across both solves. A failed solve leaves
+`next` unchanged, including for in-place steps. The workspace may hold
+partial results. A zero step copies the initial state without a solve.
+See the [two-variable example](test/ode_linear_test.cpp) for a complete
+system. For fully implicit Crank–Nicolson on `u' = f(u)`, use
+`MultistepIntegrator` with `AdamsMoultonTableau<T, 2>`.
+
 ### Adaptive steps
 
 Explicit methods provide step doubling on CPU and CUDA:
